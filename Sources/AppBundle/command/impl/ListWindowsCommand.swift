@@ -32,6 +32,12 @@ struct ListWindowsCommand: Command {
                 workspaces = workspaces.filter { monitors.contains($0.workspaceMonitor.rect.topLeftCorner) }
             }
             windows = workspaces.flatMap(\.allLeafWindowsRecursive)
+            // Surface parked native-tab members (issue #68) in the unfiltered listing so they are discoverable and
+            // targetable by `focus --window-id`. They aren't in any workspace, so only include them when not filtering
+            // by a specific workspace or monitor.
+            if args.filteringOptions.workspaces.isEmpty && args.filteringOptions.monitors.isEmpty {
+                windows += macosTabbedWindowsContainer.children.filterIsInstance(of: Window.self)
+            }
             if let pid = args.filteringOptions.pidFilter {
                 windows = windows.filter { $0.app.pid == pid }
             }

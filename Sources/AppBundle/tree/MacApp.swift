@@ -553,6 +553,37 @@ final class MacApp: AbstractApp {
         } ?? false
     }
 
+    // Switch the app's visible tab to `windowId` by pressing its tab button. This is the only reliable way to select a
+    // background tab via AX (raising the window doesn't switch tabs). The tab bar lives on whichever window is currently
+    // the front tab, so we search for an AXTabButton whose label matches the target's title.
+    // Returns whether a matching button was pressed.
+    func selectTab(_ windowId: UInt32, _ cm: CancellationMode) async -> Bool {
+        if serverArgs.isReadOnly { return false }
+        return (try? await thread?.runInLoop(cm) { [windows, axApp] (job) -> Bool in
+            let all = windows.threadGuarded
+            guard let target = all[windowId] else { return false }
+            let targetTitle = target.ax.get(Ax.titleAttr) ?? ""
+            // A front tab is by definition visible, and only a front tab exposes a bar, so only visible windows are
+            // worth walking.
+            let freshIds = Set((axApp.threadGuarded.get(Ax.windowsAttr) ?? []).map { $0.windowId })
+            // Press the BEST-matching tab button, not the first: with prefix/suffix labels (e.g. "Untitled" vs
+            // "Untitled 2") the first match can be the wrong tab. Mirror nativeTabClusters' scoring.
+            var best: (button: AXUIElement, score: Int)?
+            for id in all.keys.sorted() where freshIds.contains(id) {
+                try job.checkCancellation()
+                guard let ax = all[id]?.ax else { continue }
+                for button in try nativeTabButtons(ofWindow: ax, job) {
+                    guard let label = button.get(Ax.titleAttr),
+                          let score = tabLabelMatchScore(windowTitle: targetTitle, tabLabel: label),
+                          score > (best?.score ?? Int.min) else { continue }
+                    best = (button, score)
+                }
+            }
+            guard let best else { return false }
+            return AXUIElementPerformAction(best.button, kAXPressAction as CFString) == .success
+        }) ?? false
+    }
+
     func getAxTitle(_ windowId: UInt32, _ cm: CancellationMode) async throws -> String? {
         try await withWindow(windowId, cm) { window, job in
             window.get(Ax.titleAttr)

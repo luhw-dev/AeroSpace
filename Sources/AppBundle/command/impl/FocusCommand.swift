@@ -34,6 +34,13 @@ struct FocusCommand: Command {
                 }
             case .windowId(let windowId):
                 if let windowToFocus = Window.get(byId: windowId) {
+                    // A background native tab (issue #68) can't be focused as a tiling window; switch macOS to it by
+                    // pressing its tab button. The next refresh re-points the group's tile to it.
+                    if windowToFocus.isParkedNativeTab, let macWindow = windowToFocus as? MacWindow {
+                        let selected = await macWindow.macApp.selectTab(windowId, .cancellable)
+                        macWindow.nativeFocus()
+                        return .from(bool: selected)
+                    }
                     return .from(bool: windowToFocus.focusWindow())
                 } else {
                     return .fail(io.err("Can't find window with ID \(windowId)"))
