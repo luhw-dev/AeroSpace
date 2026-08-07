@@ -8,6 +8,7 @@ enum TreeNodeCases {
     case macosHiddenAppsWindowsContainer(MacosHiddenAppsWindowsContainer)
     case macosFullscreenWindowsContainer(MacosFullscreenWindowsContainer)
     case macosPopupWindowsContainer(MacosPopupWindowsContainer)
+    case macosTabbedWindowsContainer(MacosTabbedWindowsContainer)
     case floatingWindowsContainer(FloatingWindowsContainer)
 }
 
@@ -18,6 +19,7 @@ enum NonLeafTreeNodeCases {
     case macosHiddenAppsWindowsContainer(MacosHiddenAppsWindowsContainer)
     case macosFullscreenWindowsContainer(MacosFullscreenWindowsContainer)
     case macosPopupWindowsContainer(MacosPopupWindowsContainer)
+    case macosTabbedWindowsContainer(MacosTabbedWindowsContainer)
     case floatingWindowsContainer(FloatingWindowsContainer)
 }
 
@@ -33,6 +35,7 @@ enum NonLeafTreeNodeKind: Equatable {
     case macosHiddenAppsWindowsContainer
     case macosFullscreenWindowsContainer
     case macosPopupWindowsContainer
+    case macosTabbedWindowsContainer
     case floatingWindowsContainer
 }
 
@@ -43,6 +46,7 @@ enum WindowParentCases {
     case macosHiddenAppsWindowsContainer(MacosHiddenAppsWindowsContainer)
     case macosFullscreenWindowsContainer(MacosFullscreenWindowsContainer)
     case macosPopupWindowsContainer(MacosPopupWindowsContainer)
+    case macosTabbedWindowsContainer(MacosTabbedWindowsContainer)
     case floatingWindowsContainer(FloatingWindowsContainer)
 }
 
@@ -82,6 +86,7 @@ extension Window {
             case .macosHiddenAppsWindowsContainer(let it): .macosHiddenAppsWindowsContainer(it)
             case .macosMinimizedWindowsContainer(let it): .macosMinimizedWindowsContainer(it)
             case .macosPopupWindowsContainer(let it): .macosPopupWindowsContainer(it)
+            case .macosTabbedWindowsContainer(let it): .macosTabbedWindowsContainer(it)
             case .tilingContainer(let it): .tilingContainer(it)
             case .workspace: dieT("Workspace can't have direct Window children")
         }
@@ -99,6 +104,7 @@ extension TilingContainer {
             case .macosHiddenAppsWindowsContainer: dieT("macosHiddenAppsWindowsContainer can't be TilingContainer's parent")
             case .macosMinimizedWindowsContainer: dieT("macosMinimizedWindowsContainer can't be TilingContainer's parent")
             case .macosPopupWindowsContainer: dieT("macosPopupWindowsContainer can't be TilingContainer's parent")
+            case .macosTabbedWindowsContainer: dieT("macosTabbedWindowsContainer can't be TilingContainer's parent")
         }
     }
 }
@@ -113,6 +119,7 @@ extension TreeNode {
             case let container as MacosMinimizedWindowsContainer: .macosMinimizedWindowsContainer(container)
             case let container as MacosFullscreenWindowsContainer: .macosFullscreenWindowsContainer(container)
             case let container as MacosPopupWindowsContainer: .macosPopupWindowsContainer(container)
+            case let container as MacosTabbedWindowsContainer: .macosTabbedWindowsContainer(container)
             case let container as FloatingWindowsContainer: .floatingWindowsContainer(container)
             default: die("Unknown tree")
         }
@@ -137,6 +144,7 @@ extension NonLeafTreeNodeObject {
             case let container as MacosHiddenAppsWindowsContainer: .macosHiddenAppsWindowsContainer(container)
             case let container as MacosFullscreenWindowsContainer: .macosFullscreenWindowsContainer(container)
             case let container as MacosPopupWindowsContainer: .macosPopupWindowsContainer(container)
+            case let container as MacosTabbedWindowsContainer: .macosTabbedWindowsContainer(container)
             case let container as FloatingWindowsContainer: .floatingWindowsContainer(container)
             default: die("Unknown tree \(self)")
         }
@@ -151,6 +159,7 @@ extension NonLeafTreeNodeObject {
             case .macosFullscreenWindowsContainer: .macosFullscreenWindowsContainer
             case .macosHiddenAppsWindowsContainer: .macosHiddenAppsWindowsContainer
             case .macosPopupWindowsContainer: .macosPopupWindowsContainer
+            case .macosTabbedWindowsContainer: .macosTabbedWindowsContainer
         }
     }
 }
@@ -161,6 +170,7 @@ enum ChildParentRelation: Equatable {
     case macosNativeHiddenAppWindow
     case macosNativeMinimizedWindow
     case macosPopupWindow
+    case macosNativeTabWindow
     case tiling(parent: TilingContainer) // todo consider splitting it on 'tiles' and 'accordion'
     case rootTilingContainer
 
@@ -198,6 +208,10 @@ func getChildParentRelationOrNil(child: TreeNode, parent: NonLeafTreeNodeObject)
         case (.window, .macosMinimizedWindowsContainer): .macosNativeMinimizedWindow
         case (_, .macosMinimizedWindowsContainer): nil
         case (.macosMinimizedWindowsContainer, _): nil
+
+        case (.window, .macosTabbedWindowsContainer): .macosNativeTabWindow
+        case (_, .macosTabbedWindowsContainer): nil
+        case (.macosTabbedWindowsContainer, _): nil
 
         case (.tilingContainer, .tilingContainer(let container)),
              (.window, .tilingContainer(let container)): .tiling(parent: container)

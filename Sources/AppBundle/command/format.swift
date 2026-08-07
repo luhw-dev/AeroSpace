@@ -251,6 +251,7 @@ private func toLayoutResult(w: Window) -> Result<Primitive, InterVarExpansionErr
         case .macosNativeFullscreenWindow: .success(.string("macos_native_fullscreen"))
         case .macosNativeHiddenAppWindow: .success(.string("macos_native_window_of_hidden_app"))
         case .macosNativeMinimizedWindow: .success(.string("macos_native_minimized"))
+        case .macosNativeTabWindow: .success(.string("macos_native_tab"))
         case .macosPopupWindow: .success(.string("NULL-WINDOW-LAYOUT"))
 
         case .rootTilingContainer: .failure(.notPossible("Not possible"))

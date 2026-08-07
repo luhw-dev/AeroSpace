@@ -32,3 +32,15 @@ final class MacosPopupWindowsContainer: TreeNode, NonLeafTreeNodeObject {
         super.init(parent: NilTreeNode.instance, adaptiveWeight: 1, index: INDEX_BIND_LAST)
     }
 }
+
+@MainActor let macosTabbedWindowsContainer = MacosTabbedWindowsContainer()
+/// The container for background members of a macOS native window tab group ("Merge All Windows").
+/// macOS keeps each tab as a separate AX window with an identical frame; we tile only the representative
+/// member and park the rest here so they aren't tiled as their own slots. See
+/// https://github.com/nikitabobko/AeroSpace/issues/68
+final class MacosTabbedWindowsContainer: TreeNode, NonLeafTreeNodeObject {
+    @MainActor
+    fileprivate init() {
+        super.init(parent: NilTreeNode.instance, adaptiveWeight: 1, index: INDEX_BIND_LAST)
+    }
+}

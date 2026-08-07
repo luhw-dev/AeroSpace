@@ -209,6 +209,7 @@ extension TreeNode {
                 }
             case .macosMinimizedWindowsContainer, .macosFullscreenWindowsContainer,
                  .macosPopupWindowsContainer, .macosHiddenAppsWindowsContainer,
+                 .macosTabbedWindowsContainer,
                  .floatingWindowsContainer:
                 die("Impossible")
         }

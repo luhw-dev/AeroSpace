@@ -46,6 +46,11 @@ enum LayoutReason: Equatable {
     case standard
     /// Reason for the cur temp layout is macOS native fullscreen, minimize, or hide
     case macos(prevParentKind: NonLeafTreeNodeKind)
+    /// The window is a background member of a macOS native window tab group (issue #68), parked in
+    /// `macosTabbedWindowsContainer`. `prevParentKind` records where it should return once it stops being a tab, and
+    /// `prevWorkspace` its origin workspace name (a parked window has no workspace, so this must be captured at park
+    /// time, otherwise a release would dump it onto the currently-focused workspace).
+    case nativeTab(prevParentKind: NonLeafTreeNodeKind, prevWorkspace: String?)
 }
 
 extension Window {
@@ -56,6 +61,7 @@ extension Window {
             case .macosHiddenAppsWindowsContainer: false
             case .macosMinimizedWindowsContainer: false
             case .macosPopupWindowsContainer: false
+            case .macosTabbedWindowsContainer: false
             case .tilingContainer: false
             case .unbound: false
         }

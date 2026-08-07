@@ -1,6 +1,140 @@
 import AppKit
 import Common
 
+/// A detected macOS native window tab group (issue #68). `memberIds` are all windows of the group;
+/// `mainMemberId` is the front tab (the one that exposes the tab bar / is `kAXMain`).
+struct NativeTabCluster: Sendable {
+    let memberIds: [UInt32]
+    let mainMemberId: UInt32?
+}
+
+/// Result of scanning one app for native tab groups. `appHasTabBar` is true when ANY window of the app exposes a
+/// multi-tab bar — i.e. a tab group still exists even if no cluster formed this pass (a transient title-label flicker).
+/// It distinguishes "the group is still there, a member just didn't match" from "the group is gone (tab closed)".
+struct NativeTabDetection: Sendable {
+    let clusters: [NativeTabCluster]
+    let appHasTabBar: Bool
+}
+
+/// How well a window's title corresponds to a tab-bar label, or `nil` for no match. Only the front tab exposes the tab
+/// bar, and a tab button's label is frequently a decorated form of the member window's title rather than equal to it —
+/// e.g. Sequel Ace titles its windows "(MySQL 8.0.46) host/db/db" while the tab label is just "host/db/db" (label is a
+/// suffix), and TextEdit shows "Untitled — Edited" for the tab "Untitled" (label is a prefix). We deliberately match
+/// ONLY at the start or end of the title (never the middle) to avoid grabbing unrelated windows, and rank exact >
+/// suffix > prefix so the most specific window wins when several could match. Empty labels never match.
+func tabLabelMatchScore(windowTitle: String, tabLabel: String) -> Int? {
+    if tabLabel.isEmpty { return nil }
+    if windowTitle == tabLabel { return 3 }
+    if windowTitle.hasSuffix(tabLabel) { return 2 }
+    if windowTitle.hasPrefix(tabLabel) { return 1 }
+    return nil
+}
+
+// A native tab bar lives in the window's TITLE BAR — a shallow child of the AXWindow — never inside the (potentially
+// enormous) content subtree. `nativeTabButtons` therefore searches BREADTH-first and stops at the first AXTabGroup,
+// reading only that group's own buttons. This matters a lot: the scan runs for candidate windows on every refresh, and
+// refreshes fire on every AX notification (including the flood during a window drag). A blind depth-first walk costs up
+// to thousands of AX IPC round-trips per window; breadth-first with an early exit costs a few dozen in the common case,
+// and the node budgets cap the worst case. See https://github.com/nikitabobko/AeroSpace/issues/68
+private let nativeTabBarMaxDepth = 4 // headroom over the observed title-bar depth (1-2)
+private let nativeTabBarNodeBudget = 400
+private let nativeTabGroupMaxDepth = 3
+private let nativeTabGroupNodeBudget = 200
+
+/// The `AXTabButton` elements of `window`'s macOS native tab bar, in bar order, duplicates kept: two tabs can carry the
+/// same title (e.g. two "Untitled") and collapsing them would hide that the bar has >= 2 tabs. Empty when there is no
+/// tab bar. Must run on the app's AX thread.
+private func nativeTabButtons(ofWindow window: AXUIElement, _ job: RunLoopJob) throws -> [AXUIElement] {
+    var queue: [(el: AXUIElement, depth: Int)] = [(window, 0)]
+    var looseButtons: [AXUIElement] = [] // fallback for apps that expose buttons without an enclosing AXTabGroup
+    var visited = 0
+    while !queue.isEmpty {
+        try job.checkCancellation()
+        let (el, depth) = queue.removeFirst()
+        for child in el.get(Ax.childrenAttr) ?? [] {
+            visited += 1
+            if visited > nativeTabBarNodeBudget { return looseButtons }
+            // Read the role first (always present, one IPC) and only pay for the subrole on button-ish elements.
+            let role = child.get(Ax.roleAttr)
+            if role == "AXTabGroup" {
+                // The authoritative container — but an app can also expose an in-content NSTabView (a preferences
+                // pane) as AXTabGroup, so only accept one that actually holds AXTabButtons; otherwise keep searching.
+                let buttons = try nativeTabButtons(insideTabGroup: child, job)
+                if !buttons.isEmpty { return buttons }
+                continue
+            }
+            if role == "AXRadioButton" || role == "AXButton" {
+                if child.get(Ax.subroleAttr) == "AXTabButton" { looseButtons.append(child); continue } // buttons have no interesting children
+            }
+            if depth + 1 < nativeTabBarMaxDepth { queue.append((child, depth + 1)) }
+        }
+    }
+    return looseButtons
+}
+
+/// The tab buttons of an already-located `AXTabGroup`. They are normally its direct children, but a level or two of
+/// wrapper (scroll area / group) is tolerated.
+private func nativeTabButtons(insideTabGroup group: AXUIElement, _ job: RunLoopJob) throws -> [AXUIElement] {
+    var queue: [(el: AXUIElement, depth: Int)] = [(group, 0)]
+    var buttons: [AXUIElement] = []
+    var visited = 0
+    while !queue.isEmpty {
+        try job.checkCancellation()
+        let (el, depth) = queue.removeFirst()
+        for child in el.get(Ax.childrenAttr) ?? [] {
+            visited += 1
+            if visited > nativeTabGroupNodeBudget { return buttons }
+            if child.get(Ax.subroleAttr) == "AXTabButton" { buttons.append(child); continue }
+            if depth + 1 < nativeTabGroupMaxDepth { queue.append((child, depth + 1)) }
+        }
+    }
+    return buttons
+}
+
+/// Memoizes the (expensive) tab-bar scan of one app. `signature` captures everything the scan's result depends on —
+/// which windows exist, which of them are hidden, and their titles — so the very common refresh that changes none of
+/// them reuses the previous scan instead of re-walking AX. Any change self-heals on the next refresh.
+private struct NativeTabScanCache {
+    var signature: String = ""
+    var tabBarById: [UInt32: [String]] = [:]
+}
+
+/// Pure (AX-free, unit-testable) core of tab-group detection: given each window's title, for the front tabs the list of
+/// tab-button labels they expose (one per tab, duplicates kept), and `freshIds` (windows visible in the app's fresh
+/// window read), group the members of each tab group. A non-front member must be HIDDEN (not in `freshIds`) — that is
+/// what distinguishes a real background tab from a separate, visible same-title window. Each tab label occurrence is
+/// assigned to a distinct best-matching window, so a group never has more windows than tabs and duplicate labels still
+/// map to separate windows.
+func nativeTabClusters(titleById: [UInt32: String], tabBarById: [UInt32: [String]], freshIds: Set<UInt32>) -> [NativeTabCluster] {
+    var clusters: [NativeTabCluster] = []
+    var claimed = Set<UInt32>()
+    for frontId in tabBarById.keys.sorted() where !claimed.contains(frontId) {
+        guard let labels = tabBarById[frontId] else { continue }
+        var members: [UInt32] = []
+        var used = claimed
+        for label in labels.sorted() {
+            let best = titleById.keys
+                // Candidates: this front tab itself, or a non-front window that is HIDDEN (not in the fresh read) — a
+                // real background tab. This excludes separate visible windows that merely share a title (terminals), and
+                // never lets one group's bar claim another group's front tab.
+                .filter { !used.contains($0) && ($0 == frontId || (tabBarById[$0] == nil && !freshIds.contains($0))) }
+                .compactMap { id in tabLabelMatchScore(windowTitle: titleById[id] ?? "", tabLabel: label).map { (id: id, score: $0) } }
+                // highest score wins; ties broken by the shorter (more specific) title, then by id for determinism
+                .max { a, b in
+                    if a.score != b.score { return a.score < b.score }
+                    let la = titleById[a.id]?.count ?? 0, lb = titleById[b.id]?.count ?? 0
+                    return la != lb ? la > lb : a.id > b.id
+                }
+            if let best { members.append(best.id); used.insert(best.id) }
+        }
+        if !members.contains(frontId) { members.append(frontId) }
+        if members.count < 2 { continue }
+        for m in members { claimed.insert(m) }
+        clusters.append(NativeTabCluster(memberIds: members, mainMemberId: frontId))
+    }
+    return clusters
+}
+
 // Potential alternative implementation
 // https://github.com/swiftlang/swift-evolution/blob/main/proposals/0392-custom-actor-executors.md
 // (only available since macOS 14)
@@ -12,6 +146,7 @@ final class MacApp: AbstractApp {
     private let axApp: ThreadGuardedValue<AXUIElement>
     private let appAxSubscriptions: ThreadGuardedValue<[AxSubscription]> // keep subscriptions in memory
     private let windows: ThreadGuardedValue<[UInt32: AxWindow]> = .init([:])
+    private let nativeTabScanCache: ThreadGuardedValue<NativeTabScanCache> = .init(NativeTabScanCache())
     private var windowsCount = 0
     var lastNativeFocusedWindowId: UInt32? = nil
     private var thread: Thread?
@@ -75,6 +210,7 @@ final class MacApp: AbstractApp {
 
                 let appAxSubscriptionsThreadGuarded = app?.appAxSubscriptions
                 let windowsThreadGuarded = app?.windows
+                let nativeTabScanCacheThreadGuarded = app?.nativeTabScanCache
                 let axAppThreadGuarded = app?.axApp
 
                 Task.startUnstructured { @MainActor in
@@ -87,6 +223,7 @@ final class MacApp: AbstractApp {
 
                     // Destroy AX objects in reverse order of their creation
                     appAxSubscriptionsThreadGuarded?.destroy()
+                    nativeTabScanCacheThreadGuarded?.destroy()
                     windowsThreadGuarded?.destroy()
                     axAppThreadGuarded?.destroy()
                 }
@@ -346,6 +483,74 @@ final class MacApp: AbstractApp {
                 ]),
             ]
         } ?? [:]
+    }
+
+    // Detect macOS native tab groups (issue #68) among this app's windows.
+    //
+    // Only the FRONT tab of a "Merge All Windows" group exposes the tab bar through AX; background tabs do not. And
+    // frame-equality (Amethyst's classic heuristic) is destroyed the moment AeroSpace tiles the tabs to different
+    // frames. The one cross-window link that survives both facts is the tab bar's roster: the front tab's bar contains
+    // one AXTabButton per tab, whose title equals each member window's title. So we find each window that exposes a
+    // multi-tab bar (the front tab) and match the group's members by window title.
+    //
+    // Stateless (recomputed every refresh, so it tolerates macOS reassigning tab window ids). Title matching can miss a
+    // member whose title momentarily differs from its tab label (e.g. unsaved "— Edited" suffix, animated titles); that
+    // only fails safe toward tiling, never toward hiding a real window.
+    func detectNativeTabGroups(_ cm: CancellationMode) async throws -> NativeTabDetection {
+        try await thread?.runInLoop(cm) { [windows, axApp, nativeTabScanCache] (job) -> NativeTabDetection in
+            let all = windows.threadGuarded
+            if all.count < 2 { return NativeTabDetection(clusters: [], appHasTabBar: false) } // no possible group
+            // A real background tab is HIDDEN: it is absent from the app's fresh kAXWindowsAttribute read (which returns
+            // only visible windows). A separate standalone window — even one with an identical title (terminals reuse
+            // the shell path) — IS in the fresh read. So only the front tab and not-in-fresh windows may be group members.
+            let freshIds = Set((axApp.threadGuarded.get(Ax.windowsAttr) ?? []).map { $0.windowId })
+            let hasHiddenWindow = all.keys.contains { !freshIds.contains($0) }
+            // FAST PATH, and the reason scanning is affordable at all: with every window visible there is no candidate
+            // background tab, so no cluster can form AND no parked tab of this app can still be one (a group always has
+            // >= 1 hidden member). Skip the AX walk entirely — this is the case for nearly every app on nearly every
+            // refresh, and it is also what makes un-merge release the parked tab immediately.
+            if !hasHiddenWindow {
+                nativeTabScanCache.threadGuarded = NativeTabScanCache()
+                return NativeTabDetection(clusters: [], appHasTabBar: false)
+            }
+
+            var titleById: [UInt32: String] = [:]
+            for (id, w) in all {
+                try job.checkCancellation()
+                titleById[id] = w.ax.get(Ax.titleAttr) ?? ""
+            }
+            let signature = all.keys.sorted()
+                .map { "\($0)|\(freshIds.contains($0) ? 1 : 0)|\(titleById[$0] ?? "")" }
+                .joined(separator: "\u{1}")
+
+            var tabBarById: [UInt32: [String]] // only windows that expose a multi-tab bar (the front tabs)
+            if nativeTabScanCache.threadGuarded.signature == signature {
+                tabBarById = nativeTabScanCache.threadGuarded.tabBarById
+            } else {
+                tabBarById = [:]
+                // Only a VISIBLE window can be the front tab that exposes the bar — background tabs never do — so
+                // walking the hidden ones would be pure waste.
+                for id in all.keys.sorted() where freshIds.contains(id) {
+                    try job.checkCancellation()
+                    guard let ax = all[id]?.ax else { continue }
+                    let labels = try nativeTabButtons(ofWindow: ax, job).compactMap { $0.get(Ax.titleAttr) }
+                    if labels.count >= 2 { tabBarById[id] = labels }
+                }
+                nativeTabScanCache.threadGuarded = NativeTabScanCache(signature: signature, tabBarById: tabBarById)
+            }
+            return NativeTabDetection(
+                clusters: nativeTabClusters(titleById: titleById, tabBarById: tabBarById, freshIds: freshIds),
+                appHasTabBar: !tabBarById.isEmpty,
+            )
+        } ?? NativeTabDetection(clusters: [], appHasTabBar: false)
+    }
+
+    // Does this window expose a native multi-tab bar (>= 2 AXTabButtons)? Used at registration to recognize a brand-new
+    // tab so it can be parked immediately instead of flashing as its own tile (issue #68). Short-circuits at 2.
+    func hasNativeTabBar(_ windowId: UInt32, _ cm: CancellationMode) async throws -> Bool {
+        try await withWindow(windowId, cm) { window, job in
+            try nativeTabButtons(ofWindow: window, job).count >= 2
+        } ?? false
     }
 
     func getAxTitle(_ windowId: UInt32, _ cm: CancellationMode) async throws -> String? {

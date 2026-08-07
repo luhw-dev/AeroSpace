@@ -34,6 +34,22 @@ final class MacWindow: Window {
         let window = MacWindow(windowId, macApp, lastFloatingSize: rect?.size, parent: data.parent, adaptiveWeight: data.adaptiveWeight, index: data.index)
         allWindowsMap[windowId] = window
 
+        // A brand-new tab of an existing native tab group must not flash as its own tile before normalizeNativeTabs
+        // reconciles (issue #68). Park it immediately if the app already has a tab group — detected either by an
+        // existing parked tab (cheap, and reliable even when the new tab's own bar isn't readable yet at creation) or,
+        // for the first tab, by this window exposing a multi-tab bar. A false positive self-corrects:
+        // releaseStaleParkedTabs releases it once no group is confirmed.
+        // Only a window that would actually TILE can be a tab (skip popups/dialogs, which classify elsewhere).
+        if window.parent is TilingContainer,
+           allWindowsMap.values.count(where: { $0.macApp.pid == macApp.pid }) >= 2
+        {
+            let appHasParkedTab = macosTabbedWindowsContainer.children.contains { ($0 as? MacWindow)?.macApp.pid == macApp.pid }
+            let isTab = appHasParkedTab ? true : try await macApp.hasNativeTabBar(windowId, .cancellable)
+            if isTab {
+                parkAsNativeTab(window)
+            }
+        }
+
         try await debugWindowsIfRecording(window, .cancellable)
         if try await !restoreClosedWindowsCacheIfNeeded(newlyDetectedWindow: window) {
             await tryOnWindowDetected(window)
@@ -81,7 +97,18 @@ final class MacWindow: Window {
             return
         }
         if !skipClosedWindowsCache { cacheClosedWindowIfNeeded() }
-        let parent = unbindFromParent().parent
+        let binding = unbindFromParent()
+        let parent = binding.parent
+        // If a tiled native-tab representative just closed, promote its single parked sibling into the exact freed slot
+        // synchronously, so the tile is never empty for a frame (issue #68 close-tab flicker). Only when there is exactly
+        // one parked sibling — then it is unambiguously the group's new front tab.
+        if let tilingParent = parent as? TilingContainer {
+            let parkedSiblings = macosTabbedWindowsContainer.children.compactMap { $0 as? MacWindow }.filter { $0.macApp.pid == macApp.pid }
+            if let sibling = parkedSiblings.singleOrNil() {
+                sibling.layoutReason = .standard
+                sibling.bind(to: tilingParent, adaptiveWeight: binding.adaptiveWeight, index: min(binding.index, tilingParent.children.count))
+            }
+        }
         let deadWindowWorkspace = parent.nodeWorkspace
         let focus = focus
         if let deadWindowWorkspace, deadWindowWorkspace == focus.workspace ||
@@ -99,6 +126,7 @@ final class MacWindow: Window {
                     }
                 case .macosPopupWindowsContainer, // Don't switch back on popup destruction
                      .workspace, // Workspace is invalid parent for windows
+                     .macosTabbedWindowsContainer, // Don't switch back on background-tab destruction; the representative keeps focus
                      .macosMinimizedWindowsContainer: // Don't switch back on minimized windows destruction
                     break
             }
@@ -176,7 +204,7 @@ final class MacWindow: Window {
 
                 setAxFrame(CGPoint(x: newX, y: newY), nil)
             case .macosNativeFullscreenWindow, .macosNativeHiddenAppWindow, .macosNativeMinimizedWindow,
-                 .macosPopupWindow, .tiling, .rootTilingContainer, .shimContainerRelation: break
+                 .macosPopupWindow, .macosNativeTabWindow, .tiling, .rootTilingContainer, .shimContainerRelation: break
         }
 
         self.prevUnhiddenProportionalPositionInsideWorkspaceRect = nil
@@ -246,7 +274,7 @@ func tryOnWindowDetected(_ window: Window) async {
         case .tilingContainer, .floatingWindowsContainer, .macosMinimizedWindowsContainer,
              .macosFullscreenWindowsContainer, .macosHiddenAppsWindowsContainer:
             _ = await onWindowDetected(.defaultEnv, CmdIoImpl.emptyStdinIgnoringOut, window)
-        case .macosPopupWindowsContainer, .unbound:
+        case .macosPopupWindowsContainer, .macosTabbedWindowsContainer, .unbound:
             break
     }
 }
