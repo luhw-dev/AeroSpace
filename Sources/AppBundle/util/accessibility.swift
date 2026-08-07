@@ -279,6 +279,12 @@ enum Ax {
         key: kAXFocusedWindowAttribute,
         getter: windowOrNil,
     )
+    /// Direct AX children. `dumpAxRecursive` deliberately ignores `AXChildren` as too verbose, so reading
+    /// children explicitly (e.g. to find native-tab `AXTabButton`s, issue #68) requires this attr.
+    static let childrenAttr = ReadableAttrImpl<[AXUIElement]>(
+        key: kAXChildrenAttribute,
+        getter: { ($0 as? NSArray)?.map { $0 as! AXUIElement } ?? [] },
+    )
     //static let mainWindowAttr = ReadableAttrImpl<AXUIElement>(
     //    key: kAXMainWindowAttribute,
     //    getter: tryGetWindow
