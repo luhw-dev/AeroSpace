@@ -11,6 +11,37 @@ let usage =
     \(subcommandDescriptions.sortedBy { $0[0] }.toPaddingTable(columnSeparator: "   ").joined(separator: "\n"))
     """
 
+/// Every exchange with the server ends in an NWConnection receive, which never returns if the server accepts the
+/// connection and then goes quiet: a wedged server, or one left running from a different build. With no deadline the
+/// CLI waits forever, printing nothing, which silently stalls any script or CI job that shells out to `aerospace`.
+/// Cancelling the Swift task would not help, because an NWConnection receive is not cancellation-aware. So the
+/// watchdog warns once the wait stops looking normal and terminates the process at the hard deadline.
+///
+/// The hard deadline is generous because some commands are legitimately slow: `debug-windows` walks an app's whole
+/// accessibility tree, and a busy app can take seconds to answer.
+private let serverWarnAfter: Duration = .seconds(5)
+private let serverGiveUpAfter: Duration = .seconds(30)
+
+private func withServerWatchdog<T>(_ body: () async -> T) async -> T {
+    let watchdog = Task.startUnstructured {
+        try await Task.sleep(for: serverWarnAfter)
+        eprint("Still waiting for the AeroSpace server to respond...")
+        try await Task.sleep(for: serverGiveUpAfter - serverWarnAfter)
+        exit(
+            EXIT_CODE_TWO,
+            err: """
+                The AeroSpace server accepted the connection but didn't respond within \(serverGiveUpAfter).
+                Possible fixes:
+                  - Restart AeroSpace.app
+                  - Make sure only one AeroSpace instance is running (a server left over from another build
+                    accepts connections but can't answer this client)
+                """,
+        )
+    }
+    defer { watchdog.cancel() }
+    return await body()
+}
+
 @main
 struct Main {
     static func main() async {
@@ -26,7 +57,7 @@ struct Main {
         if args.first == "--version" || args.first == "-v" {
             let connection = NWConnection(to: NWEndpoint.unix(path: socketPath), using: .tcp)
             let serverVersionAndHash: String?
-            switch await connection.initConnection().error {
+            switch await withServerWatchdog({ await connection.initConnection() }).error {
                 case nil:
                     let ans = await run(connection, [], stdin: "", windowId: nil, workspace: nil, failExitCode: EXIT_CODE_TWO)
                     serverVersionAndHash = ans.serverVersionAndHash
@@ -69,7 +100,7 @@ struct Main {
 
         let connection = NWConnection(to: NWEndpoint.unix(path: socketPath), using: .tcp)
 
-        switch await connection.initConnection().error {
+        switch await withServerWatchdog({ await connection.initConnection() }).error {
             case nil: break
             case .customError(let msg):
                 exit(failExitCode, err: msg)
@@ -155,14 +186,16 @@ func runSubscribe(_ connection: NWConnection, _ args: StrArrSlice, windowId: UIn
 }
 
 func run(_ connection: NWConnection, _ args: StrArrSlice, stdin: String, windowId: UInt32?, workspace: String?, failExitCode: Int32) async -> ServerAnswer {
-    if let e = await connection.writeAtomic(ClientRequest(args: args.toArray(), stdin: stdin, windowId: windowId, workspace: workspace)).error {
-        exit(failExitCode, err: "Failed to write to server socket: \(e)")
-    }
+    await withServerWatchdog {
+        if let e = await connection.writeAtomic(ClientRequest(args: args.toArray(), stdin: stdin, windowId: windowId, workspace: workspace)).error {
+            exit(failExitCode, err: "Failed to write to server socket: \(e)")
+        }
 
-    switch await connection.readNonAtomic() {
-        case .success(let answer):
-            return (try? JSONDecoder().decode(ServerAnswer.self, from: answer)) ?? exitT(EXIT_CODE_TWO, err: "Failed to parse server response: \(String(data: answer, encoding: .utf8).prettyDescription)")
-        case .failure(let error):
-            exit(failExitCode, err: "Failed to read from server socket: \(error)")
+        switch await connection.readNonAtomic() {
+            case .success(let answer):
+                return (try? JSONDecoder().decode(ServerAnswer.self, from: answer)) ?? exitT(EXIT_CODE_TWO, err: "Failed to parse server response: \(String(data: answer, encoding: .utf8).prettyDescription)")
+            case .failure(let error):
+                exit(failExitCode, err: "Failed to read from server socket: \(error)")
+        }
     }
 }
