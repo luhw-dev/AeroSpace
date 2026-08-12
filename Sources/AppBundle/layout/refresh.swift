@@ -194,11 +194,20 @@ private func layoutWorkspaces() async throws {
         workspace.allLeafWindowsRecursive.forEach { ($0 as! MacWindow).unhideFromCorner() } // todo as!
         try await workspace.layoutWorkspace()
     }
-    for workspace in Workspace.all where !workspace.isVisible {
-        let corner = monitorToOptimalHideCorner[workspace.workspaceMonitor.rect.topLeftCorner] ?? .bottomRightCorner
-        for window in workspace.allLeafWindowsRecursive {
-            try await (window as! MacWindow).hideInCorner(corner) // todo as!
+    // Hiding costs one blocking accessibility read per window, and windows of different apps are answered by different
+    // threads, so awaiting them one at a time serializes work that has no reason to be serial. The delay is visible:
+    // the loop above has already moved the incoming workspace's windows on screen, so until the last outgoing window is
+    // parked the two workspaces overlap. Run them concurrently to shrink that overlap.
+    try await withThrowingTaskGroup(of: Void.self) { group in
+        for workspace in Workspace.all where !workspace.isVisible {
+            let corner = monitorToOptimalHideCorner[workspace.workspaceMonitor.rect.topLeftCorner] ?? .bottomRightCorner
+            for window in workspace.allLeafWindowsRecursive {
+                group.addTask { @Sendable @MainActor in
+                    try await (window as! MacWindow).hideInCorner(corner) // todo as!
+                }
+            }
         }
+        try await group.waitForAll()
     }
 }
 
