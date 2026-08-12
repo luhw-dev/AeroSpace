@@ -23,10 +23,18 @@ extension TreeNode {
                 try await workspace.rootTilingContainer.layoutRecursive(point, width: width, height: height, virtual: virtual, context)
                 try await workspace.floatingWindowsContainer.layoutRecursive(point, width: width, height: height, virtual: virtual, context)
             case .floatingWindowsContainer(let container):
-                for window in container.children.filterIsInstance(of: Window.self) {
-                    window.lastAppliedLayoutPhysicalRect = nil
-                    window.lastAppliedLayoutVirtualRect = nil
-                    try await window.layoutFloatingWindow(context)
+                // Each layoutFloatingWindow blocks on an accessibility read answered by that window's own app thread,
+                // so awaiting them one by one serializes independent work (same reasoning as the concurrent hide loop
+                // in layoutWorkspaces).
+                try await withThrowingTaskGroup(of: Void.self) { group in
+                    for window in container.children.filterIsInstance(of: Window.self) {
+                        group.addTask { @Sendable @MainActor in
+                            window.lastAppliedLayoutPhysicalRect = nil
+                            window.lastAppliedLayoutVirtualRect = nil
+                            try await window.layoutFloatingWindow(context)
+                        }
+                    }
+                    try await group.waitForAll()
                 }
             case .window(let window):
                 if window.windowId != currentlyManipulatedWithMouseWindowId {

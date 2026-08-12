@@ -22,9 +22,28 @@ private func validateStillPopups() async throws {
 
 @MainActor
 private func _normalizeLayoutReason(workspace: Workspace, windows: [Window]) async throws {
-    for window in windows {
-        let isMacosFullscreen = try await window.isMacosFullscreen(.cancellable)
-        let isMacosMinimized = try await (!isMacosFullscreen).andAsync { @MainActor @Sendable in try await window.isMacosMinimized(.cancellable) }
+    // The fullscreen/minimized checks are accessibility reads answered by each window's own app thread. Read them
+    // concurrently up front (independent, read-only), then mutate the tree serially in the original window order so
+    // bind order stays deterministic.
+    let macosState: [(isMacosFullscreen: Bool, isMacosMinimized: Bool)] = try await withThrowingTaskGroup(
+        of: (Int, Bool, Bool).self,
+        returning: [(isMacosFullscreen: Bool, isMacosMinimized: Bool)].self,
+    ) { group in
+        for (index, window) in windows.enumerated() {
+            group.addTask { @Sendable @MainActor in
+                let isMacosFullscreen = try await window.isMacosFullscreen(.cancellable)
+                let isMacosMinimized = try await (!isMacosFullscreen).andAsync { @MainActor @Sendable in try await window.isMacosMinimized(.cancellable) }
+                return (index, isMacosFullscreen, isMacosMinimized)
+            }
+        }
+        var result = [(isMacosFullscreen: Bool, isMacosMinimized: Bool)](repeating: (false, false), count: windows.count)
+        for try await (index, isMacosFullscreen, isMacosMinimized) in group {
+            result[index] = (isMacosFullscreen, isMacosMinimized)
+        }
+        return result
+    }
+    for (index, window) in windows.enumerated() {
+        let (isMacosFullscreen, isMacosMinimized) = macosState[index]
         let isMacosWindowOfHiddenApp = !isMacosFullscreen && !isMacosMinimized &&
             !config.automaticallyUnhideMacosHiddenApps && window.macAppUnsafe.nsApp.isHidden
         switch window.layoutReason {

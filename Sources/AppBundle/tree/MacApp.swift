@@ -287,6 +287,30 @@ final class MacApp: AbstractApp {
     func setAxFrame(_ windowId: UInt32, _ topLeft: CGPoint?, _ size: CGSize?) {
         setFrameJobs.removeValue(forKey: windowId)?.cancel()
         setFrameJobs[windowId] = withWindowAsync(windowId, .cancellable) { [axApp] window, job in
+            // Skip the whole write chain when the window is already where we're about to put it. layoutWorkspaces()
+            // re-applies the layout on EVERY session (a plain `focus left` included) plus once more in the scheduled
+            // complete refresh, so in steady state nearly every setAxFrame is a rewrite of identical geometry. Writes
+            // are the expensive half of AX: each one triggers layout work inside the target app and emits
+            // kAXMovedNotification, which schedules yet another refresh.
+            //
+            // This checks the LIVE frame (same reasoning as hideInCorner's guard), never a remembered one, so a window
+            // that its own app moved is still corrected. The tolerance only absorbs fractional-coordinate rounding
+            // (layout math produces halves, apps report integral frames); real divergence — including terminals
+            // snapping the size we set to their cell grid — is far larger and keeps being rewritten as before.
+            let tolerance: CGFloat = 1.5
+            func alreadyApplied() -> Bool {
+                if let topLeft {
+                    guard let current = window.get(Ax.topLeftCornerAttr),
+                          abs(current.x - topLeft.x) < tolerance, abs(current.y - topLeft.y) < tolerance else { return false }
+                }
+                if let size {
+                    guard let current = window.get(Ax.sizeAttr),
+                          abs(current.width - size.width) < tolerance, abs(current.height - size.height) < tolerance else { return false }
+                }
+                return true
+            }
+            if alreadyApplied() { return }
+            try job.checkCancellation()
             try disableAnimations(app: axApp.threadGuarded, job) {
                 try setFrame(window, topLeft, size, job)
             }
