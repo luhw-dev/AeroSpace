@@ -150,9 +150,13 @@ final class MacWindow: Window {
     @MainActor
     func hideInCorner(_ corner: OptimalHideCorner) async throws {
         guard let nodeMonitor else { return }
+        // One read serves both jobs below: capturing the pre-hide position (first time only) and checking whether the
+        // window is already parked (every time). It also replaces the separate getAxSize the bottomLeft corner used to
+        // need, since the size is right here.
+        let windowRect = try await getAxRect(.cancellable)
         // Don't accidentally override prevUnhiddenEmulationPosition in case of subsequent `hideInCorner` calls
         if !isHiddenInCorner {
-            guard let windowRect = try await getAxRect(.cancellable) else { return }
+            guard let windowRect else { return }
             // Check for isHiddenInCorner for the second time because of the suspension point above
             if !isHiddenInCorner {
                 let topLeftCorner = windowRect.topLeftCorner
@@ -168,7 +172,8 @@ final class MacWindow: Window {
         let p: CGPoint
         switch corner {
             case .bottomLeftCorner:
-                guard let s = try await getAxSize(.cancellable) else { fallthrough }
+                let knownSize: CGSize? = if let windowRect { windowRect.size } else { try await getAxSize(.cancellable) }
+                guard let s = knownSize else { fallthrough }
                 // Zoom will jump off if you do one pixel offset https://github.com/nikitabobko/AeroSpace/issues/527
                 // todo this ad hoc won't be necessary once I implement optimization suggested by Zalim
                 let onePixelOffset = macApp.appId == .zoom ? .zero : CGPoint(x: 1, y: -1)
@@ -179,6 +184,20 @@ final class MacWindow: Window {
                 let onePixelOffset = macApp.appId == .zoom ? .zero : CGPoint(x: 1, y: 1)
                 p = nodeMonitor.visibleRect.bottomRightCorner - onePixelOffset
         }
+        // Already parked? Then don't write. layoutWorkspaces() runs on EVERY session, including plain `focus left`,
+        // and it re-hides every window of every invisible workspace, so this is the common case, not the rare one.
+        // Re-writing costs a whole setFrame job and makes macOS emit kAXMovedNotification, which schedules another
+        // refresh, which hides again.
+        //
+        // "Parked" must be judged against the corner NEIGHBORHOOD, never against the exact target: macOS refuses to
+        // push a window entirely off screen, so the parking write lands CLAMPED, tens of pixels away from the point we
+        // asked for (observed ~50px on the y axis — roughly "keep the title bar reachable"). A clamped window stays
+        // exactly where the clamp put it, so an exact comparison never matches and the skip never fires. The windows
+        // this check must keep correcting jump far away from the corner (iPhone Mirroring re-centers itself, issue
+        // #545), not tens of pixels, so the tolerance distinguishes them cleanly. And this checks the LIVE position
+        // rather than remembering what we last wrote, so a window its app moved on its own is still corrected.
+        let parkedTolerance: CGFloat = 60
+        if let current = windowRect?.topLeftCorner, abs(current.x - p.x) <= parkedTolerance, abs(current.y - p.y) <= parkedTolerance { return }
         setAxFrame(p, nil)
     }
 
