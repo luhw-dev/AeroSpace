@@ -767,15 +767,23 @@ private func setFrame(_ window: AXUIElement, _ topLeft: CGPoint?, _ size: CGSize
 // Some undocumented magic
 // References: https://github.com/koekeishiya/yabai/commit/3fe4c77b001e1a4f613c26f01ea68c0f09327f3a
 //             https://github.com/rxhanson/Rectangle/pull/285
+//
+// AXEnhancedUserInterface makes AppKit ANIMATE frame changes, which is why it has to be off while we move a window.
+// Turning it back on afterwards is what used to make this expensive: Chromium apps (Arc, Chrome, Electron) read it as
+// "a screen reader just attached" and rebuild the accessibility tree for all of their web content, one entry per
+// element per tab. Turning it off is cheap; turning it back on is not.
+//
+// So don't turn it back on. Once it is off, the read below returns false and this becomes a single cheap read forever.
+// It stays self-correcting: if something (VoiceOver attaching, the app itself) turns it on again, the next window move
+// turns it back off.
+//
+// The tradeoff is that an app we have moved stays in non-enhanced mode, so an assistive client would get a poorer
+// description of it. AeroSpace only ever reads window position, size, title and the window list, none of which needs
+// enhanced mode. And the flag is very likely on in the first place *because* AeroSpace is an accessibility client, so
+// restoring it mostly restored a cost we caused ourselves.
 private func disableAnimations<T>(app: AXUIElement, _ job: RunLoopJob, _ body: () throws -> T) throws -> T {
-    let wasEnabled = app.get(Ax.enhancedUserInterfaceAttr) == true
-    if wasEnabled {
+    if app.get(Ax.enhancedUserInterfaceAttr) == true {
         app.set(Ax.enhancedUserInterfaceAttr, false)
-    }
-    defer {
-        if wasEnabled {
-            app.set(Ax.enhancedUserInterfaceAttr, true)
-        }
     }
     try job.checkCancellation()
     return try body()
