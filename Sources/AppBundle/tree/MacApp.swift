@@ -261,6 +261,20 @@ final class MacApp: AbstractApp {
                 .windowId
         }
         guard let windowId else { return nil }
+        if MacWindow.allWindowsMap[windowId] == nil {
+            // Focus can discover a replacement window before the complete refresh removes its predecessor
+            // (e.g. Chrome's profile picker). Commands and activation events may lay out that intermediate tree,
+            // giving the new window only half the workspace. Refresh this app before registering the new tile.
+            // Reuse the normal liveness check: absence from AXWindows alone does NOT mean a native tab is dead.
+            let aliveWindowIds = try await refreshAndGetAliveWindowIds(
+                frontmostAppBundleId: NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+            ).toSet()
+            for window in MacWindow.allWindows where window.macApp === self && !aliveWindowIds.contains(window.windowId) {
+                // The caller is about to adopt the native focus. Don't activate an old layout neighbor meanwhile.
+                window.garbageCollect(skipClosedWindowsCache: false, restoreFocus: false)
+            }
+            guard aliveWindowIds.contains(windowId) else { return nil }
+        }
         return try await MacWindow.getOrRegister(windowId: windowId, macApp: self)
     }
 

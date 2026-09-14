@@ -92,7 +92,7 @@ final class MacWindow: Window {
     // skipClosedWindowsCache is an optimization when it's definitely not necessary to cache closed window.
     //                        If you are unsure, it's better to pass `false`
     @MainActor
-    func garbageCollect(skipClosedWindowsCache: Bool) {
+    func garbageCollect(skipClosedWindowsCache: Bool, restoreFocus: Bool = true) {
         if MacWindow.allWindowsMap.removeValue(forKey: windowId) == nil {
             return
         }
@@ -109,6 +109,7 @@ final class MacWindow: Window {
                 sibling.bind(to: tilingParent, adaptiveWeight: binding.adaptiveWeight, index: min(binding.index, tilingParent.children.count))
             }
         }
+        if !restoreFocus { return }
         let deadWindowWorkspace = parent.nodeWorkspace
         let focus = focus
         if let deadWindowWorkspace, deadWindowWorkspace == focus.workspace ||
