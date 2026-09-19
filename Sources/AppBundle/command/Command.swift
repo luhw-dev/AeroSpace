@@ -10,6 +10,14 @@ protocol Command: AeroAny, Equatable, Sendable {
 
     /// We should reset closedWindowsCache when the command can potentially change the tree
     var shouldResetClosedWindowsCache: Bool { get }
+
+    /// Read-only queries (list-*, config) don't need a layout pass nor a follow-up complete refresh session.
+    /// Status bars poll them, so running the full session for every call burns CPU for nothing
+    var isReadOnly: Bool { get }
+}
+
+extension Command {
+    var isReadOnly: Bool { false }
 }
 
 extension Command {
